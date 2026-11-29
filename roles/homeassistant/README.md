@@ -249,6 +249,30 @@ ansible-playbook site.yml \
 
 > Replace `<target-ip>` with your host's IP address (e.g., from `ansible_host` in your inventory).
 
+### Marketplace (HACS replacement — no sidebar icon)
+
+Since HA 2026.11.x, the built-in **Marketplace** integration replaces HACS. It has been
+configured on this install since 2025-07-23 and takes over any legacy
+`custom_components/hacs` install automatically on every normal start — including deleting
+the old HACS files via `shutil.rmtree()` (`homeassistant/components/marketplace/migration.py`).
+This is intentional, not a bug: don't try to reinstall/restore HACS.
+
+By design it does **not** get a sidebar icon (`show_in_sidebar=False` in
+`homeassistant/components/marketplace/__init__.py` — "reached from the Settings dashboard, so
+it never shows in the sidebar"). Ways to reach it:
+
+| Method | How |
+|--------|-----|
+| **Settings UI (most reliable)** | Settings → Devices & Services → find the "Marketplace" integration card → open it |
+| Public URL (Cloudflare tunnel) | `https://dreamlead.be/marketplace` — also linked from the maintenance dashboard |
+| Direct URL (by IP) | `http://<target-ip>:8123/marketplace` |
+| Direct URL (by mDNS) | `http://homeassistant.local:8123/marketplace` |
+| Old HACS bookmark | `http://<target-ip>:8123/hacs` auto-redirects to `/marketplace` |
+
+First use requires accepting a one-time warning inside the Marketplace panel itself —
+install/update actions fail silently until that's done (the dialog that references "the
+Marketplace" and reading its warning first is this exact step).
+
 ---
 
 ## Argon One Fan Configuration
