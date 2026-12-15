@@ -8,10 +8,10 @@ bind-dynamic
 except-interface={{ nanopirouter_wan_interface }}
 except-interface=lo
 
-# DNS upstream → PiHole, fallback to Cloudflare if PiHole is down
+# DNS upstream → PiHole, fallback to Quad9 (filtered, DNSSEC) if PiHole is down
 server={{ nanopirouter_dns_server }}
-server=1.1.1.1
-server=1.0.0.1
+server=9.9.9.9
+server=149.112.112.112
 no-resolv
 strict-order
 
