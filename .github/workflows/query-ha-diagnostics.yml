@@ -32,6 +32,19 @@ jobs:
           curl -s -H "Authorization: Bearer ${HA_TOKEN}" \
             "http://localhost:8123/api/history/period/${START}?filter_entity_id=sensor.solis_s5_eh1p_battery_soc" \
             | python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d[0]) if d and d[0] else 0, 'points'); print(d[0][-3:] if d and d[0] else d)"
+          echo "--- last 10 days of battery_soc ONLY, no second entity ---"
+          START10=$(date -u -d '10 days ago' +%Y-%m-%dT%H:%M:%S)
+          curl -s -H "Authorization: Bearer ${HA_TOKEN}" \
+            "http://localhost:8123/api/history/period/${START10}?filter_entity_id=sensor.solis_s5_eh1p_battery_soc" \
+            -o /tmp/soc10.json
+          wc -c /tmp/soc10.json
+          python3 -c "import json; d=json.load(open('/tmp/soc10.json')); print(len(d[0]) if d and d[0] else 0, 'points'); print('first', d[0][0] if d and d[0] else None); print('last', d[0][-1] if d and d[0] else None)"
+          echo "--- same 10 days WITH second entity (comma list) ---"
+          curl -s -H "Authorization: Bearer ${HA_TOKEN}" \
+            "http://localhost:8123/api/history/period/${START10}?filter_entity_id=sensor.solis_s5_eh1p_battery_soc,input_text.solar_charge_decision" \
+            -o /tmp/soc10b.json
+          wc -c /tmp/soc10b.json
+          python3 -c "import json; d=json.load(open('/tmp/soc10b.json')); print(len(d), 'entity lists'); [print(len(x), x[0]['entity_id'] if x else None) for x in d]"
 
       - name: Analyze nightly battery drain on no_charge nights
         env:
