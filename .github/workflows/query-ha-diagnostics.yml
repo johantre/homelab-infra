@@ -143,3 +143,130 @@ jobs:
           if not found:
               print("  Never dropped below threshold after 22:00 in this window — forecast held up all night.")
           PYEOF
+
+  forecast-source-accuracy:
+    runs-on: [self-hosted, homeassistant, prod]
+    steps:
+      - name: Verify secret present
+        run: |
+          if [[ -z "${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}" ]]; then
+            echo "Missing secret HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC" >&2
+            exit 1
+          fi
+
+      - name: Compare Solcast vs Forecast.Solar 7-day windows against logged actuals
+        env:
+          HA_TOKEN: ${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import urllib.parse
+          import urllib.request
+          from datetime import datetime, timedelta
+          from zoneinfo import ZoneInfo
+
+          TZ = ZoneInfo("Europe/Brussels")
+          UTC = ZoneInfo("UTC")
+          TOKEN = os.environ["HA_TOKEN"]
+          BASE = "http://localhost:8123"
+
+          def api_get(path):
+              req = urllib.request.Request(
+                  BASE + path,
+                  headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read())
+
+          def parse_ts(raw):
+              raw = raw.replace("Z", "+00:00")
+              if "." in raw:
+                  head, tail = raw.split(".", 1)
+                  frac, _, tz = tail.partition("+")
+                  tzsep = "+"
+                  if tz == "":
+                      frac, _, tz = tail.partition("-")
+                      tzsep = "-"
+                  frac = (frac + "000000")[:6]
+                  raw = f"{head}.{frac}{tzsep}{tz}" if tz else f"{head}.{frac}"
+              return datetime.fromisoformat(raw)
+
+          def fmt(dt):
+              return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
+
+          # --- 1. Live window_csv attributes: Solcast & Forecast.Solar, day -1..-7 ---
+          solcast_state = api_get("/api/states/sensor.solcast_7day_window_stats")
+          fsolar_state = api_get("/api/states/sensor.forecast_solar_7day_window_stats")
+
+          def parse_window(state_obj):
+              csv = state_obj.get("attributes", {}).get("window_csv", "")
+              vals = [float(v) for v in csv.split(",") if v.strip() != ""]
+              return vals  # index 0 = today (in progress), 1 = yesterday, ... 7 = day-7
+
+          solcast_window = parse_window(solcast_state)
+          fsolar_window = parse_window(fsolar_state)
+
+          today = datetime.now(TZ).date()
+
+          # --- 2. Actuals: raw history of input_number.solar_actual_kwh (logged once/day at 20:00) ---
+          start = datetime.combine(today - timedelta(days=9), datetime.min.time(), tzinfo=TZ)
+          end = datetime.now(TZ)
+          qs = urllib.parse.urlencode({
+              "filter_entity_id": "input_number.solar_actual_kwh,input_number.solar_forecast_kwh",
+              "end_time": fmt(end),
+              "minimal_response": "false",
+          })
+          data = api_get(f"/api/history/period/{fmt(start)}?{qs}")
+          actual_by_date = {}
+          forecast_logged_by_date = {}
+          for entity_list in data:
+              if not entity_list:
+                  continue
+              eid = entity_list[0]["entity_id"]
+              target = actual_by_date if eid == "input_number.solar_actual_kwh" else forecast_logged_by_date
+              for item in entity_list:
+                  ts_raw = item.get("last_updated") or item.get("last_changed")
+                  try:
+                      ts = parse_ts(ts_raw).astimezone(TZ)
+                      val = float(item["state"])
+                  except (KeyError, ValueError, TypeError):
+                      continue
+                  # actual is logged at 20:00 FOR that same calendar day
+                  target[ts.date()] = val
+
+          print(f"{'Date':<12} {'Solcast fc':>11} {'F.Solar fc':>11} {'Actual':>8} {'|Solcast-Act|':>14} {'|FSolar-Act|':>13} {'Closer':>10}")
+          print("-" * 85)
+
+          solcast_errs = []
+          fsolar_errs = []
+          for n in range(1, 8):
+              d = today - timedelta(days=n)
+              sc = solcast_window[n] if n < len(solcast_window) else None
+              fs = fsolar_window[n] if n < len(fsolar_window) else None
+              act = actual_by_date.get(d)
+
+              sc_err = abs(sc - act) if sc is not None and act is not None else None
+              fs_err = abs(fs - act) if fs is not None and act is not None else None
+              if sc_err is not None:
+                  solcast_errs.append(sc_err)
+              if fs_err is not None:
+                  fsolar_errs.append(fs_err)
+
+              closer = "n/a"
+              if sc_err is not None and fs_err is not None:
+                  closer = "Solcast" if sc_err < fs_err else ("F.Solar" if fs_err < sc_err else "tie")
+
+              print(f"{d.isoformat():<12} {str(sc):>11} {str(fs):>11} {str(act):>8} {str(round(sc_err,2) if sc_err is not None else None):>14} {str(round(fs_err,2) if fs_err is not None else None):>13} {closer:>10}")
+
+          print("-" * 85)
+          if solcast_errs:
+              print(f"Solcast  mean abs error: {sum(solcast_errs)/len(solcast_errs):.2f} kWh (n={len(solcast_errs)})")
+          if fsolar_errs:
+              print(f"F.Solar  mean abs error: {sum(fsolar_errs)/len(fsolar_errs):.2f} kWh (n={len(fsolar_errs)})")
+          print()
+          print("NOTE: these are zero-lead-time ('today', captured just after local midnight) forecasts,")
+          print("not the ~24h-lead 22:00 forecast actually used for the charge decision. Treat as a")
+          print("general accuracy comparison between the two providers, not a re-score of specific nights.")
+          PYEOF
+
