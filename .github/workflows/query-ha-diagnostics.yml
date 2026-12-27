@@ -19,7 +19,7 @@ jobs:
             exit 1
           fi
 
-      - name: Analyze nightly battery drain on no_charge nights
+      - name: Analyze nightly household consumption
         env:
           HA_TOKEN: ${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}
           DAYS_BACK: ${{ inputs.days_back }}
@@ -79,8 +79,9 @@ jobs:
                   eid = entity_list[0]["entity_id"]
                   points = []
                   for item in entity_list:
+                      ts_raw = item.get("last_updated") or item.get("last_changed")
                       try:
-                          ts = parse_ts(item["last_changed"]).astimezone(TZ)
+                          ts = parse_ts(ts_raw).astimezone(TZ)
                           points.append((ts, item["state"]))
                       except (KeyError, ValueError):
                           continue
@@ -96,11 +97,37 @@ jobs:
                       break
               return result
 
-          now = datetime.now(TZ)
-          entities = ["sensor.solis_s5_eh1p_battery_soc", "input_text.solar_charge_decision"]
+          def integrate_power_kwh(points, window_start, window_end):
+              """Left-Riemann sum: each point's power holds until the next point."""
+              pts = [(ts, s) for ts, s in points if window_start <= ts <= window_end]
+              if not pts:
+                  return None
+              total_wh = 0.0
+              prev_ts = window_start
+              prev_power = None
+              for ts, state in pts:
+                  try:
+                      p = float(state)
+                  except (TypeError, ValueError):
+                      p = None
+                  if prev_power is not None:
+                      hours = (ts - prev_ts).total_seconds() / 3600
+                      total_wh += prev_power * hours
+                  prev_ts, prev_power = ts, p
+              if prev_power is not None:
+                  hours = (window_end - prev_ts).total_seconds() / 3600
+                  total_wh += prev_power * hours
+              return round(total_wh / 1000, 2)
 
-          print(f"{'Night of':<12} {'Decision':<24} {'SOC@22:00':>10} {'SOC@07:00':>10} {'Drop %':>8} {'Est. kWh':>9}")
-          print("-" * 80)
+          now = datetime.now(TZ)
+          entities = [
+              "sensor.solis_s5_eh1p_battery_soc",
+              "input_text.solar_charge_decision",
+              "sensor.solis_s5_eh1p_household_load_power",
+          ]
+
+          print(f"{'Night of':<12} {'Decision':<24} {'SOC 22h->07h':<14} {'Household kWh (22:00-07:00)':>28}")
+          print("-" * 85)
 
           rows = []
           for i in range(DAYS_BACK, -1, -1):
@@ -113,37 +140,30 @@ jobs:
               series = fetch_window(night_start - timedelta(minutes=30), night_end + timedelta(minutes=5), entities)
               soc_points = series.get("sensor.solis_s5_eh1p_battery_soc", [])
               decision_points = series.get("input_text.solar_charge_decision", [])
+              load_points = series.get("sensor.solis_s5_eh1p_household_load_power", [])
 
               decision = state_at_or_before(decision_points, night_start + timedelta(minutes=5))
               soc_start = state_at_or_before(soc_points, night_start + timedelta(minutes=5))
               soc_end = state_at_or_before(soc_points, night_end)
+              household_kwh = integrate_power_kwh(load_points, night_start, night_end)
 
-              try:
-                  soc_start_f = float(soc_start)
-                  soc_end_f = float(soc_end)
-                  drop = soc_start_f - soc_end_f
-                  est_kwh = round(drop / 100 * BATTERY_CAP_KWH, 2)
-                  drop_str = f"{drop:.1f}"
-                  soc_start_str = f"{soc_start_f:.0f}%"
-                  soc_end_str = f"{soc_end_f:.0f}%"
-              except (TypeError, ValueError):
-                  drop = None
-                  est_kwh = None
-                  drop_str = soc_start_str = soc_end_str = "n/a"
+              soc_str = f"{soc_start}%->{soc_end}%" if soc_start and soc_end else "n/a"
+              print(f"{day.isoformat():<12} {str(decision):<24} {soc_str:<14} {str(household_kwh):>28}")
+              rows.append((day, decision, household_kwh))
 
-              print(f"{day.isoformat():<12} {str(decision):<24} {soc_start_str:>10} {soc_end_str:>10} {drop_str:>8} {str(est_kwh):>9}")
-              rows.append((day, decision, drop, est_kwh))
-
-          no_charge_drops = [r[3] for r in rows if r[1] == "no_charge" and r[3] is not None]
-          print("-" * 80)
-          if no_charge_drops:
-              avg = sum(no_charge_drops) / len(no_charge_drops)
-              print(f"Average overnight drain on 'no_charge' nights (n={len(no_charge_drops)}): {avg:.2f} kWh")
-              print(f"Min: {min(no_charge_drops):.2f} kWh | Max: {max(no_charge_drops):.2f} kWh")
+          valid = [r[2] for r in rows if r[2] is not None]
+          print("-" * 85)
+          if valid:
+              avg = sum(valid) / len(valid)
+              print(f"Average household consumption 22:00-07:00 over {len(valid)} nights: {avg:.2f} kWh")
+              print(f"Min: {min(valid):.2f} kWh | Max: {max(valid):.2f} kWh")
+              if rows and rows[-1][2] is not None:
+                  last_night = rows[-1][2]
+                  print(f"Last night ({rows[-1][0].isoformat()}): {last_night:.2f} kWh -> {'+' if last_night > avg else ''}{round(last_night - avg, 2)} kWh vs average")
           else:
-              print("No 'no_charge' nights with complete data found in this window.")
+              print("No usable household load data found in this window.")
           PYEOF
 
       - name: Write job summary
         if: always()
-        run: echo "See step log above for the nightly battery drain table." >> "$GITHUB_STEP_SUMMARY"
+        run: echo "See step log above for the nightly consumption table." >> "$GITHUB_STEP_SUMMARY"
