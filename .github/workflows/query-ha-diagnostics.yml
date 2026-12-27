@@ -45,6 +45,19 @@ jobs:
               with urllib.request.urlopen(req, timeout=30) as resp:
                   return json.loads(resp.read())
 
+          def parse_ts(raw):
+              raw = raw.replace("Z", "+00:00")
+              if "." in raw:
+                  head, tail = raw.split(".", 1)
+                  frac, _, tz = tail.partition("+")
+                  tzsep = "+"
+                  if tz == "":
+                      frac, _, tz = tail.partition("-")
+                      tzsep = "-"
+                  frac = (frac + "000000")[:6]
+                  raw = f"{head}.{frac}{tzsep}{tz}" if tz else f"{head}.{frac}"
+              return datetime.fromisoformat(raw)
+
           now = datetime.now(TZ)
           start = now - timedelta(days=DAYS_BACK + 1)
           start_iso = start.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S")
@@ -64,11 +77,13 @@ jobs:
               points = []
               for item in entity_list:
                   try:
-                      ts = datetime.fromisoformat(item["last_changed"].replace("Z", "+00:00")).astimezone(TZ)
+                      ts = parse_ts(item["last_changed"]).astimezone(TZ)
                       points.append((ts, item["state"]))
-                  except (KeyError, ValueError):
+                  except (KeyError, ValueError) as e:
+                      print(f"parse fail for {eid}: {item.get('last_changed')!r} ({e})")
                       continue
               series[eid] = sorted(points)
+              print(f"loaded {len(points)} points for {eid}, first={points[0] if points else None}, last={points[-1] if points else None}")
 
           def state_at_or_before(points, target):
               result = None
