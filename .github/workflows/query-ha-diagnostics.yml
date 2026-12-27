@@ -198,9 +198,13 @@ jobs:
           # --- 1. Live window_csv attributes: Solcast & Forecast.Solar, day -1..-7 ---
           solcast_state = api_get("/api/states/sensor.solcast_7day_window_stats")
           fsolar_state = api_get("/api/states/sensor.forecast_solar_7day_window_stats")
+          print("solcast attributes:", solcast_state.get("attributes"))
+          print("fsolar attributes:", fsolar_state.get("attributes"))
 
           def parse_window(state_obj):
               csv = state_obj.get("attributes", {}).get("window_csv", "")
+              if isinstance(csv, list):
+                  return [float(v) for v in csv]
               vals = [float(v) for v in csv.split(",") if v.strip() != ""]
               return vals  # index 0 = today (in progress), 1 = yesterday, ... 7 = day-7
 
