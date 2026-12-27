@@ -3,13 +3,13 @@ name: Query HA Diagnostics
 on:
   workflow_dispatch:
     inputs:
-      days_back:
-        description: 'How many nights back to analyze'
+      date:
+        description: 'Date (YYYY-MM-DD, local) of the night to inspect — the 22:00 decision on this date'
         required: false
-        default: '10'
+        default: '2026-12-26'
 
 jobs:
-  nightly-battery-drain:
+  forecast-update-cadence:
     runs-on: [self-hosted, homeassistant, prod]
     steps:
       - name: Verify secret present
@@ -19,10 +19,10 @@ jobs:
             exit 1
           fi
 
-      - name: Analyze nightly household consumption
+      - name: Trace forecast updates through the night
         env:
           HA_TOKEN: ${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}
-          DAYS_BACK: ${{ inputs.days_back }}
+          NIGHT_DATE: ${{ inputs.date }}
         run: |
           python3 - <<'PYEOF'
           import json
@@ -35,9 +35,9 @@ jobs:
           TZ = ZoneInfo("Europe/Brussels")
           UTC = ZoneInfo("UTC")
           TOKEN = os.environ["HA_TOKEN"]
-          DAYS_BACK = int(os.environ.get("DAYS_BACK", "10"))
+          NIGHT_DATE = os.environ["NIGHT_DATE"]
           BASE = "http://localhost:8123"
-          BATTERY_CAP_KWH = 15.36
+          THRESHOLD = 12.29
 
           def api_get(path):
               req = urllib.request.Request(
@@ -70,6 +70,7 @@ jobs:
                   "filter_entity_id": ",".join(entities),
                   "end_time": end_iso,
                   "minimal_response": "false",
+                  "significant_changes_only": "0",
               })
               data = api_get(f"/api/history/period/{start_iso}?{qs}")
               series = {}
@@ -88,82 +89,55 @@ jobs:
                   series[eid] = sorted(points)
               return series
 
-          def state_at_or_before(points, target):
-              result = None
-              for ts, state in points:
-                  if ts <= target:
-                      result = state
-                  else:
-                      break
-              return result
+          day = datetime.strptime(NIGHT_DATE, "%Y-%m-%d").date()
+          window_start = datetime.combine(day, time(20, 0), tzinfo=TZ)
+          window_end = window_start + timedelta(hours=14)  # 20:00 -> 10:00 next day
+          charge_window_start = datetime.combine(day, time(22, 5), tzinfo=TZ)
+          charge_window_end = charge_window_start + timedelta(hours=7, minutes=50)  # 22:05 -> 05:55
 
-          def integrate_power_kwh(points, window_start, window_end):
-              """Left-Riemann sum: each point's power holds until the next point."""
-              pts = [(ts, s) for ts, s in points if window_start <= ts <= window_end]
-              if not pts:
-                  return None
-              total_wh = 0.0
-              prev_ts = window_start
-              prev_power = None
-              for ts, state in pts:
-                  try:
-                      p = float(state)
-                  except (TypeError, ValueError):
-                      p = None
-                  if prev_power is not None:
-                      hours = (ts - prev_ts).total_seconds() / 3600
-                      total_wh += prev_power * hours
-                  prev_ts, prev_power = ts, p
-              if prev_power is not None:
-                  hours = (window_end - prev_ts).total_seconds() / 3600
-                  total_wh += prev_power * hours
-              return round(total_wh / 1000, 2)
-
-          now = datetime.now(TZ)
           entities = [
-              "sensor.solis_s5_eh1p_battery_soc",
-              "input_text.solar_charge_decision",
-              "sensor.solis_s5_eh1p_household_load_power",
+              "sensor.solcast_pv_forecast_forecast_tomorrow",
+              "sensor.solcast_pv_forecast_forecast_today",
+              "sensor.solar_effective_forecast_kwh",
           ]
+          series = fetch_window(window_start, window_end, entities)
 
-          print(f"{'Night of':<12} {'Decision':<24} {'SOC 22h->07h':<14} {'Household kWh (22:00-07:00)':>28}")
-          print("-" * 85)
+          print(f"Night: decision at 22:00 on {day.isoformat()}, charge window {charge_window_start.strftime('%H:%M')}-{charge_window_end.strftime('%H:%M (+1d)')}")
+          print(f"Threshold: {THRESHOLD} kWh")
+          print("-" * 100)
 
-          rows = []
-          for i in range(DAYS_BACK, -1, -1):
-              day = (now - timedelta(days=i)).date()
-              night_start = datetime.combine(day, time(22, 0), tzinfo=TZ)
-              night_end = night_start + timedelta(hours=9)  # 07:00 next morning
-              if night_end > now:
+          all_points = []
+          for eid in entities:
+              for ts, state in series.get(eid, []):
+                  all_points.append((ts, eid, state))
+          all_points.sort()
+
+          for ts, eid, state in all_points:
+              try:
+                  val = float(state)
+                  flag = "  <-- BELOW THRESHOLD" if val < THRESHOLD else ""
+                  val_str = f"{val:.4f}"
+              except (TypeError, ValueError):
+                  flag = ""
+                  val_str = str(state)
+              in_window = "charge-window-open" if charge_window_start <= ts <= charge_window_end else "charge-window-closed"
+              print(f"{ts.strftime('%Y-%m-%d %H:%M:%S')}  {eid:<45} {val_str:>10}  [{in_window}]{flag}")
+
+          print("-" * 100)
+          print("First point at/after 22:00 where the relevant value was < threshold (if any):")
+          found = False
+          for ts, eid, state in all_points:
+              if eid != "sensor.solar_effective_forecast_kwh":
                   continue
-
-              series = fetch_window(night_start - timedelta(minutes=30), night_end + timedelta(minutes=5), entities)
-              soc_points = series.get("sensor.solis_s5_eh1p_battery_soc", [])
-              decision_points = series.get("input_text.solar_charge_decision", [])
-              load_points = series.get("sensor.solis_s5_eh1p_household_load_power", [])
-
-              decision = state_at_or_before(decision_points, night_start + timedelta(minutes=5))
-              soc_start = state_at_or_before(soc_points, night_start + timedelta(minutes=5))
-              soc_end = state_at_or_before(soc_points, night_end)
-              household_kwh = integrate_power_kwh(load_points, night_start, night_end)
-
-              soc_str = f"{soc_start}%->{soc_end}%" if soc_start and soc_end else "n/a"
-              print(f"{day.isoformat():<12} {str(decision):<24} {soc_str:<14} {str(household_kwh):>28}")
-              rows.append((day, decision, household_kwh))
-
-          valid = [r[2] for r in rows if r[2] is not None]
-          print("-" * 85)
-          if valid:
-              avg = sum(valid) / len(valid)
-              print(f"Average household consumption 22:00-07:00 over {len(valid)} nights: {avg:.2f} kWh")
-              print(f"Min: {min(valid):.2f} kWh | Max: {max(valid):.2f} kWh")
-              if rows and rows[-1][2] is not None:
-                  last_night = rows[-1][2]
-                  print(f"Last night ({rows[-1][0].isoformat()}): {last_night:.2f} kWh -> {'+' if last_night > avg else ''}{round(last_night - avg, 2)} kWh vs average")
-          else:
-              print("No usable household load data found in this window.")
+              try:
+                  val = float(state)
+              except (TypeError, ValueError):
+                  continue
+              if val < THRESHOLD and ts >= charge_window_start:
+                  in_window = charge_window_start <= ts <= charge_window_end
+                  print(f"  {ts.strftime('%Y-%m-%d %H:%M:%S')}: {val:.4f} kWh — {'WITHIN' if in_window else 'AFTER'} the charge window")
+                  found = True
+                  break
+          if not found:
+              print("  Never dropped below threshold after 22:00 in this window — forecast held up all night.")
           PYEOF
-
-      - name: Write job summary
-        if: always()
-        run: echo "See step log above for the nightly consumption table." >> "$GITHUB_STEP_SUMMARY"
