@@ -19,6 +19,20 @@ jobs:
             exit 1
           fi
 
+      - name: Debug clock and recent history
+        env:
+          HA_TOKEN: ${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}
+        run: |
+          echo "Runner date (UTC): $(date -u)"
+          echo "Runner date (local): $(date)"
+          curl -s -H "Authorization: Bearer ${HA_TOKEN}" http://localhost:8123/api/ | head -c 300
+          echo
+          echo "--- last 3h of battery_soc raw ---"
+          START=$(date -u -d '3 hours ago' +%Y-%m-%dT%H:%M:%S)
+          curl -s -H "Authorization: Bearer ${HA_TOKEN}" \
+            "http://localhost:8123/api/history/period/${START}?filter_entity_id=sensor.solis_s5_eh1p_battery_soc" \
+            | python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d[0]) if d and d[0] else 0, 'points'); print(d[0][-3:] if d and d[0] else d)"
+
       - name: Analyze nightly battery drain on no_charge nights
         env:
           HA_TOKEN: ${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}
