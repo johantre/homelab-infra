@@ -19,33 +19,6 @@ jobs:
             exit 1
           fi
 
-      - name: Debug clock and recent history
-        env:
-          HA_TOKEN: ${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}
-        run: |
-          echo "Runner date (UTC): $(date -u)"
-          echo "Runner date (local): $(date)"
-          curl -s -H "Authorization: Bearer ${HA_TOKEN}" http://localhost:8123/api/ | head -c 300
-          echo
-          echo "--- last 3h of battery_soc raw ---"
-          START=$(date -u -d '3 hours ago' +%Y-%m-%dT%H:%M:%S)
-          curl -s -H "Authorization: Bearer ${HA_TOKEN}" \
-            "http://localhost:8123/api/history/period/${START}?filter_entity_id=sensor.solis_s5_eh1p_battery_soc" \
-            | python3 -c "import json,sys; d=json.load(sys.stdin); print(len(d[0]) if d and d[0] else 0, 'points'); print(d[0][-3:] if d and d[0] else d)"
-          echo "--- last 10 days of battery_soc ONLY, no second entity ---"
-          START10=$(date -u -d '10 days ago' +%Y-%m-%dT%H:%M:%S)
-          curl -s -H "Authorization: Bearer ${HA_TOKEN}" \
-            "http://localhost:8123/api/history/period/${START10}?filter_entity_id=sensor.solis_s5_eh1p_battery_soc" \
-            -o /tmp/soc10.json
-          wc -c /tmp/soc10.json
-          python3 -c "import json; d=json.load(open('/tmp/soc10.json')); print(len(d[0]) if d and d[0] else 0, 'points'); print('first', d[0][0] if d and d[0] else None); print('last', d[0][-1] if d and d[0] else None)"
-          echo "--- same 10 days WITH second entity (comma list) ---"
-          curl -s -H "Authorization: Bearer ${HA_TOKEN}" \
-            "http://localhost:8123/api/history/period/${START10}?filter_entity_id=sensor.solis_s5_eh1p_battery_soc,input_text.solar_charge_decision" \
-            -o /tmp/soc10b.json
-          wc -c /tmp/soc10b.json
-          python3 -c "import json; d=json.load(open('/tmp/soc10b.json')); print(len(d), 'entity lists'); [print(len(x), x[0]['entity_id'] if x else None) for x in d]"
-
       - name: Analyze nightly battery drain on no_charge nights
         env:
           HA_TOKEN: ${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}
@@ -54,11 +27,13 @@ jobs:
           python3 - <<'PYEOF'
           import json
           import os
+          import urllib.parse
           import urllib.request
           from datetime import datetime, timedelta, time
           from zoneinfo import ZoneInfo
 
           TZ = ZoneInfo("Europe/Brussels")
+          UTC = ZoneInfo("UTC")
           TOKEN = os.environ["HA_TOKEN"]
           DAYS_BACK = int(os.environ.get("DAYS_BACK", "10"))
           BASE = "http://localhost:8123"
@@ -85,32 +60,32 @@ jobs:
                   raw = f"{head}.{frac}{tzsep}{tz}" if tz else f"{head}.{frac}"
               return datetime.fromisoformat(raw)
 
-          now = datetime.now(TZ)
-          start = now - timedelta(days=DAYS_BACK + 1)
-          start_iso = start.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S")
+          def fmt(dt):
+              return dt.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")
 
-          path = (
-              f"/api/history/period/{start_iso}"
-              "?filter_entity_id=sensor.solis_s5_eh1p_battery_soc,input_text.solar_charge_decision"
-              "&minimal_response=false"
-          )
-          data = api_get(path)
-
-          series = {}
-          for entity_list in data:
-              if not entity_list:
-                  continue
-              eid = entity_list[0]["entity_id"]
-              points = []
-              for item in entity_list:
-                  try:
-                      ts = parse_ts(item["last_changed"]).astimezone(TZ)
-                      points.append((ts, item["state"]))
-                  except (KeyError, ValueError) as e:
-                      print(f"parse fail for {eid}: {item.get('last_changed')!r} ({e})")
+          def fetch_window(start_dt, end_dt, entities):
+              start_iso = fmt(start_dt)
+              end_iso = fmt(end_dt)
+              qs = urllib.parse.urlencode({
+                  "filter_entity_id": ",".join(entities),
+                  "end_time": end_iso,
+                  "minimal_response": "false",
+              })
+              data = api_get(f"/api/history/period/{start_iso}?{qs}")
+              series = {}
+              for entity_list in data:
+                  if not entity_list:
                       continue
-              series[eid] = sorted(points)
-              print(f"loaded {len(points)} points for {eid}, first={points[0] if points else None}, last={points[-1] if points else None}")
+                  eid = entity_list[0]["entity_id"]
+                  points = []
+                  for item in entity_list:
+                      try:
+                          ts = parse_ts(item["last_changed"]).astimezone(TZ)
+                          points.append((ts, item["state"]))
+                      except (KeyError, ValueError):
+                          continue
+                  series[eid] = sorted(points)
+              return series
 
           def state_at_or_before(points, target):
               result = None
@@ -121,8 +96,8 @@ jobs:
                       break
               return result
 
-          soc_points = series.get("sensor.solis_s5_eh1p_battery_soc", [])
-          decision_points = series.get("input_text.solar_charge_decision", [])
+          now = datetime.now(TZ)
+          entities = ["sensor.solis_s5_eh1p_battery_soc", "input_text.solar_charge_decision"]
 
           print(f"{'Night of':<12} {'Decision':<24} {'SOC@22:00':>10} {'SOC@07:00':>10} {'Drop %':>8} {'Est. kWh':>9}")
           print("-" * 80)
@@ -134,6 +109,10 @@ jobs:
               night_end = night_start + timedelta(hours=9)  # 07:00 next morning
               if night_end > now:
                   continue
+
+              series = fetch_window(night_start - timedelta(minutes=30), night_end + timedelta(minutes=5), entities)
+              soc_points = series.get("sensor.solis_s5_eh1p_battery_soc", [])
+              decision_points = series.get("input_text.solar_charge_decision", [])
 
               decision = state_at_or_before(decision_points, night_start + timedelta(minutes=5))
               soc_start = state_at_or_before(soc_points, night_start + timedelta(minutes=5))
