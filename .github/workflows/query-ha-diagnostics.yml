@@ -1,0 +1,128 @@
+name: Query HA Diagnostics
+
+on:
+  workflow_dispatch:
+    inputs:
+      days_back:
+        description: 'How many nights back to analyze'
+        required: false
+        default: '10'
+
+jobs:
+  nightly-battery-drain:
+    runs-on: [self-hosted, homeassistant, prod]
+    steps:
+      - name: Verify secret present
+        run: |
+          if [[ -z "${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}" ]]; then
+            echo "Missing secret HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC" >&2
+            exit 1
+          fi
+
+      - name: Analyze nightly battery drain on no_charge nights
+        env:
+          HA_TOKEN: ${{ secrets.HA_LONG_LIVED_TOKEN_GH_ACTIONS_GIT_SYNC }}
+          DAYS_BACK: ${{ inputs.days_back }}
+        run: |
+          python3 - <<'PYEOF'
+          import json
+          import os
+          import urllib.request
+          from datetime import datetime, timedelta, time
+          from zoneinfo import ZoneInfo
+
+          TZ = ZoneInfo("Europe/Brussels")
+          TOKEN = os.environ["HA_TOKEN"]
+          DAYS_BACK = int(os.environ.get("DAYS_BACK", "10"))
+          BASE = "http://localhost:8123"
+          BATTERY_CAP_KWH = 15.36
+
+          def api_get(path):
+              req = urllib.request.Request(
+                  BASE + path,
+                  headers={"Authorization": f"Bearer {TOKEN}", "Content-Type": "application/json"},
+              )
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.loads(resp.read())
+
+          now = datetime.now(TZ)
+          start = now - timedelta(days=DAYS_BACK + 1)
+          start_iso = start.astimezone(ZoneInfo("UTC")).strftime("%Y-%m-%dT%H:%M:%S")
+
+          path = (
+              f"/api/history/period/{start_iso}"
+              "?filter_entity_id=sensor.solis_s5_eh1p_battery_soc,input_text.solar_charge_decision"
+              "&minimal_response=false"
+          )
+          data = api_get(path)
+
+          series = {}
+          for entity_list in data:
+              if not entity_list:
+                  continue
+              eid = entity_list[0]["entity_id"]
+              points = []
+              for item in entity_list:
+                  try:
+                      ts = datetime.fromisoformat(item["last_changed"].replace("Z", "+00:00")).astimezone(TZ)
+                      points.append((ts, item["state"]))
+                  except (KeyError, ValueError):
+                      continue
+              series[eid] = sorted(points)
+
+          def state_at_or_before(points, target):
+              result = None
+              for ts, state in points:
+                  if ts <= target:
+                      result = state
+                  else:
+                      break
+              return result
+
+          soc_points = series.get("sensor.solis_s5_eh1p_battery_soc", [])
+          decision_points = series.get("input_text.solar_charge_decision", [])
+
+          print(f"{'Night of':<12} {'Decision':<24} {'SOC@22:00':>10} {'SOC@07:00':>10} {'Drop %':>8} {'Est. kWh':>9}")
+          print("-" * 80)
+
+          rows = []
+          for i in range(DAYS_BACK, -1, -1):
+              day = (now - timedelta(days=i)).date()
+              night_start = datetime.combine(day, time(22, 0), tzinfo=TZ)
+              night_end = night_start + timedelta(hours=9)  # 07:00 next morning
+              if night_end > now:
+                  continue
+
+              decision = state_at_or_before(decision_points, night_start + timedelta(minutes=5))
+              soc_start = state_at_or_before(soc_points, night_start + timedelta(minutes=5))
+              soc_end = state_at_or_before(soc_points, night_end)
+
+              try:
+                  soc_start_f = float(soc_start)
+                  soc_end_f = float(soc_end)
+                  drop = soc_start_f - soc_end_f
+                  est_kwh = round(drop / 100 * BATTERY_CAP_KWH, 2)
+                  drop_str = f"{drop:.1f}"
+                  soc_start_str = f"{soc_start_f:.0f}%"
+                  soc_end_str = f"{soc_end_f:.0f}%"
+              except (TypeError, ValueError):
+                  drop = None
+                  est_kwh = None
+                  drop_str = soc_start_str = soc_end_str = "n/a"
+
+              print(f"{day.isoformat():<12} {str(decision):<24} {soc_start_str:>10} {soc_end_str:>10} {drop_str:>8} {str(est_kwh):>9}")
+              rows.append((day, decision, drop, est_kwh))
+
+          no_charge_drops = [r[3] for r in rows if r[1] == "no_charge" and r[3] is not None]
+          print("-" * 80)
+          if no_charge_drops:
+              avg = sum(no_charge_drops) / len(no_charge_drops)
+              print(f"Average overnight drain on 'no_charge' nights (n={len(no_charge_drops)}): {avg:.2f} kWh")
+              print(f"Min: {min(no_charge_drops):.2f} kWh | Max: {max(no_charge_drops):.2f} kWh")
+          else:
+              print("No 'no_charge' nights with complete data found in this window.")
+          PYEOF
+
+      - name: Write job summary
+        if: always()
+        run: echo "See step log above for the nightly battery drain table." >> "$GITHUB_STEP_SUMMARY"
