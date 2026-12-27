@@ -99,6 +99,8 @@ jobs:
               "sensor.solcast_pv_forecast_forecast_tomorrow",
               "sensor.solcast_pv_forecast_forecast_today",
               "sensor.solar_effective_forecast_kwh",
+              "sensor.energy_production_today",
+              "sensor.energy_production_tomorrow",
           ]
           series = fetch_window(window_start, window_end, entities)
 
